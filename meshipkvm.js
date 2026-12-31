@@ -86,6 +86,15 @@ function CreateIPKVMManager(parent) {
             manager.onStateChanged = onStateChanged;
             manager.onPortsChanged = onPortsChanged;
             manager.start();
+        } else if (mesh.kvm.model == 3) { // PiKVM
+            const manager = CreatePiKvmManager(obj, host, port, mesh.kvm.user, mesh.kvm.pass);
+            manager.meshid = mesh._id;
+            manager.relayid = mesh.relayid;
+            manager.domainid = mesh._id.split('/')[1];
+            obj.managedGroups[mesh._id] = manager;
+            manager.onStateChanged = onStateChanged;
+            manager.onPortsChanged = onPortsChanged;
+            manager.start();
         }
     }
 
@@ -207,8 +216,10 @@ function CreateIPKVMManager(parent) {
 
                         // Set the connectivity state if needed
                         if (obj.managedPorts[nodeid] == null) {
-                            parent.SetConnectivityState(sender.meshid, nodeid, Date.now(), 1, 1, null, null);
+                            parent.SetConnectivityState(sender.meshid, nodeid, Date.now(), 1, (port.Power === false) ? 8 : ((port.Power === null) ? 7 : 1), null, null);
                             obj.managedPorts[nodeid] = { name: port.Name, meshid: sender.meshid, portid: port.PortId, portType: port.PortType, portNo: port.PortIndex };
+                        } else if (port.Power !== undefined) {
+                            parent.SetConnectivityState(sender.meshid, nodeid, Date.now(), 1, (port.Power === false) ? 8 : ((port.Power === null) ? 7 : 1), null, null); // This port reports its power state: on, off, or null when it cannot tell (7 = present)
                         }
 
                         // Update busy state
@@ -222,6 +233,9 @@ function CreateIPKVMManager(parent) {
                         }
                     });
                 } else {
+                    // Update the power state if this port reports it
+                    if (port.Power !== undefined) { parent.SetConnectivityState(sender.meshid, nodeid, Date.now(), 1, (port.Power === false) ? 8 : ((port.Power === null) ? 7 : 1), null, null); }
+
                     // Update busy state
                     const portInfo = obj.managedPorts[nodeid];
                     if ((portInfo.sessions != null) != (port.StatAvailable != 0)) {
@@ -313,6 +327,7 @@ function CreateIPKVMManager(parent) {
         if (user == null) return null;
         const rights = parent.webserver.GetNodeRights(user, reqinfo.kvmmanager.meshid, reqinfo.nodeid);
         if ((rights & MESHRIGHT_REMOTECONTROL) == 0) return null;
+        reqinfo.rights = rights;
         return user;
     }
 
@@ -332,7 +347,7 @@ function CreateIPKVMManager(parent) {
             const token = makeIpKvmToken(req, reqinfo.nodeid);
             if (token == null) { next(); return; }
             if (reqinfo.urltoken == null) {
-                res.redirect(reqinfo.basepath + '/' + IPKVM_TOKEN_PREFIX + token + ((reqinfo.relurl == '/') ? '/jsclient/Client.asp' : reqinfo.relurl) + reqinfo.search);
+                res.redirect(reqinfo.basepath + '/' + IPKVM_TOKEN_PREFIX + token + ((reqinfo.relurl == '/') ? (reqinfo.kvmmanager.landingPath || '/jsclient/Client.asp') : reqinfo.relurl) + reqinfo.search);
                 return;
             }
             reqinfo.urltoken = token;
@@ -1060,6 +1075,549 @@ function CreateWebPowerSwitch(parent, hostname, port, username, password) {
 }
 
 
+// Create PiKVM Manager
+// Talks to the kvmd API of a PiKVM (https://github.com/pikvm/kvmd) and serves a small viewer from MeshCentral itself.
+// The PiKVM web interface is never proxied: the browser only gets the viewer page, the MJPEG stream and a filtered websocket.
+function CreatePiKvmManager(parent, hostname, port, username, password) {
+    const https = require('https');
+    const obj = {};
+    const relays = {}; // Active stream and websocket relays, id --> close function
+    const viewers = {}; // Active websocket relays, id --> session
+    var relayNextId = 1;
+    var updateTimer = null;
+    var retryTimer = null;
+
+    const MESHRIGHT_REMOTEVIEWONLY = 0x00000100;
+    const MESHRIGHT_DESKLIMITEDINPUT = 0x00001000;
+    const MESHRIGHT_ADMIN = 0xFFFFFFFF;
+    const PIKVM_PORTID = 'pikvm'; // Never changes, so the node id of the single port stays the same
+    const PIKVM_MAXRESPONSE = 1048576; // Largest REST answer we accept from the device
+    const PIKVM_MAXEVENT = 65536; // Largest websocket event we relay
+    const PIKVM_MAXBUFFER = 1048576; // Most bytes we queue for a websocket peer that is not reading
+
+    // Key names kvmd accepts, these are web KeyboardEvent.code values (kvmd/keyboard/mappings.py, WEB_TO_EVDEV)
+    const PIKVM_KEYS = {};
+    ('KeyA,KeyB,KeyC,KeyD,KeyE,KeyF,KeyG,KeyH,KeyI,KeyJ,KeyK,KeyL,KeyM,KeyN,KeyO,KeyP,KeyQ,KeyR,KeyS,KeyT,KeyU,KeyV,KeyW,KeyX,KeyY,KeyZ,'
+        + 'Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Digit0,Enter,Escape,Backspace,Tab,Space,Minus,Equal,BracketLeft,BracketRight,'
+        + 'Backslash,Semicolon,Quote,Backquote,Comma,Period,Slash,CapsLock,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12,PrintScreen,Insert,Home,PageUp,Delete,'
+        + 'End,PageDown,ArrowRight,ArrowLeft,ArrowDown,ArrowUp,ControlLeft,ShiftLeft,AltLeft,MetaLeft,ControlRight,ShiftRight,AltRight,MetaRight,Pause,'
+        + 'ScrollLock,NumLock,ContextMenu,NumpadDivide,NumpadMultiply,NumpadSubtract,NumpadAdd,NumpadEnter,Numpad1,Numpad2,Numpad3,Numpad4,Numpad5,'
+        + 'Numpad6,Numpad7,Numpad8,Numpad9,Numpad0,NumpadDecimal,Power,IntlBackslash,IntlYen,IntlRo,KanaMode,Convert,NonConvert,AudioVolumeMute,'
+        + 'AudioVolumeUp,AudioVolumeDown,F13,F14,F15,F16,F17,F18,F19,F20,F21,F22,F23,F24').split(',').forEach(function (k) { PIKVM_KEYS[k] = 1; });
+    // Keys left to a user with the "limited input" right, the same ones the desktop of an agent device lets thru: no modifier, function or system keys
+    const PIKVM_LIMITED_KEYS = {};
+    ('KeyA,KeyB,KeyC,KeyD,KeyE,KeyF,KeyG,KeyH,KeyI,KeyJ,KeyK,KeyL,KeyM,KeyN,KeyO,KeyP,KeyQ,KeyR,KeyS,KeyT,KeyU,KeyV,KeyW,KeyX,KeyY,KeyZ,'
+        + 'Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Digit0,Enter,Backspace,Space,Insert,Home,PageUp,Delete,End,PageDown,'
+        + 'ArrowRight,ArrowLeft,ArrowDown,ArrowUp').split(',').forEach(function (k) { PIKVM_LIMITED_KEYS[k] = 1; });
+    const PIKVM_BUTTONS = { left: 1, right: 1, middle: 1, up: 1, down: 1 }; // kvmd/mouse.py, MOUSE_TO_EVDEV
+    const PIKVM_DEVICE_EVENTS = { hid: 1, atx: 1, streamer: 1, pong: 1 }; // Device events the viewer is allowed to see
+    const PIKVM_STREAM_FLAGS = ['advance_headers', 'dual_final_frames']; // uStreamer browser workarounds the viewer may ask for
+
+    obj.state = 0; // 0 = Disconnected, 1 = Connecting, 2 = Connected
+    obj.ports = [];
+    obj.portCount = 0;
+    obj.started = false;
+    obj.landingPath = '/viewer'; // Where a remote control request lands, relative to the port URL
+    obj.kvmdVersion = null;
+
+    // Events
+    obj.onStateChanged = null;
+    obj.onPortsChanged = null;
+
+    obj.start = function () {
+        if (obj.started) return;
+        obj.started = true;
+        if (obj.state == 0) {
+            if (obj.relayid) {
+                obj.router = CreateMiniRouter(parent, obj.relayid, hostname, port);
+                obj.router.start(function () { connect(); });
+            } else {
+                connect();
+            }
+        }
+    }
+
+    obj.stop = function () {
+        if (!obj.started) return;
+        obj.started = false;
+        if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
+        setState(0);
+        obj.ports = [];
+        for (var i in relays) { relays[i](); } // Close all viewer sessions
+        if (obj.router) { obj.router.stop(); delete obj.router; }
+    }
+
+    // If the relay device has changed, update our router
+    obj.updateRelayId = function (relayid) {
+        obj.relayid = relayid;
+        if (obj.router != null) { obj.router.nodeid = relayid; }
+    }
+
+    function setState(newState) {
+        if (obj.state == newState) return;
+        obj.state = newState;
+        if (obj.onStateChanged != null) { obj.onStateChanged(obj, newState); }
+        if ((newState == 2) && (updateTimer == null)) { updateTimer = setInterval(obj.update, 10000); }
+        if ((newState != 2) && (updateTimer != null)) { clearInterval(updateTimer); updateTimer = null; }
+        if ((newState == 0) && (obj.started == true) && (retryTimer == null)) { retryTimer = setTimeout(connect, 20000); }
+        if (newState == 0) { obj.ports = []; obj.portCount = 0; }
+    }
+
+    function connect() {
+        if ((obj.state != 0) || (obj.started != true)) return;
+        if (retryTimer != null) { clearTimeout(retryTimer); retryTimer = null; }
+        setState(1); // 1 = Connecting
+        authenticate(function (ok) {
+            if (obj.state != 1) return;
+            if (ok !== true) { setState(0); return; }
+            obj.update();
+        });
+    }
+
+    // Authentication hook, called before the first request of every connection attempt.
+    // Header authentication has nothing to set up: kvmd checks the X-KVMD-User and X-KVMD-Passwd headers on each request.
+    // Token login plugs in here: POST /api/auth/login with user and passwd (the password followed by the TOTP code when
+    // 2FA is on), keep the auth_token cookie of the answer, have getAuthHeaders() return it as a Cookie header, then call func(true).
+    function authenticate(func) {
+        func(true);
+    }
+
+    // Credentials for the device. Every outbound request (REST, MJPEG stream, websocket) gets its headers from here and nowhere else.
+    function getAuthHeaders() {
+        return { 'X-KVMD-User': username, 'X-KVMD-Passwd': password };
+    }
+
+    // The device answered 401 or 403. Drop the connection, the reconnect timer will run authenticate() again.
+    function onAuthRejected() {
+        parent.parent.debug('relay', 'PiKVM: Authentication rejected by ' + hostname);
+        setState(0);
+    }
+
+    function isAuthRejected(res) {
+        return ((res.statusCode == 401) || (res.statusCode == 403));
+    }
+
+    // When relayed thru an agent, all traffic to the device goes to the local port of the router
+    function deviceHost() { return obj.router ? 'localhost' : hostname; }
+    function devicePort() { return obj.router ? obj.router.tcpServerPort : port; }
+
+    function deviceRequestOptions(url, method) {
+        return { hostname: deviceHost(), port: devicePort(), rejectUnauthorized: false, path: url, method: method, headers: getAuthHeaders() };
+    }
+
+    obj.update = function () {
+        obj.fetch('/api/info', 'GET', null, function (sender, tag, data, res) {
+            const info = parseApiResult(data, res);
+            if (info == null) { setState(0); return; }
+            obj.fetch('/api/atx', 'GET', null, function (sender, tag, data, res) {
+                const atx = parseApiResult(data, res);
+                if (atx == null) { setState(0); return; }
+
+                // The port is named after the hostname the device reports, if any
+                var name = hostname;
+                if (isObject(info.meta) && isObject(info.meta.server) && (typeof info.meta.server.host == 'string') && (info.meta.server.host.trim().length > 0)) { name = info.meta.server.host.trim().substring(0, 256); }
+                if (isObject(info.system) && isObject(info.system.kvmd) && (typeof info.system.kvmd.version == 'string')) { obj.kvmdVersion = info.system.kvmd.version.substring(0, 32); }
+
+                // Power state of the controlled computer, only known if the device has ATX control
+                var power = null;
+                if ((atx.enabled === true) && isObject(atx.leds) && (typeof atx.leds.power == 'boolean')) { power = atx.leds.power; }
+
+                obj.portCount = 1;
+                setState(2); // 2 = Connected
+                var portchanged = false;
+                if (obj.ports[0] == null) {
+                    // Add the port
+                    obj.ports[0] = { PortNumber: 1, PortId: PIKVM_PORTID, Name: name, Status: 1, Class: 'KVM', Type: 'PiKVM', StatAvailable: 0, Power: power };
+                    portchanged = true;
+                } else {
+                    // Update the port
+                    const kport = obj.ports[0];
+                    if (kport.Name != name) { kport.Name = name; portchanged = true; }
+                    if (kport.Power !== power) { kport.Power = power; portchanged = true; }
+                }
+                if (portchanged && (obj.onPortsChanged != null)) { obj.onPortsChanged(obj, [0]); }
+            });
+        });
+    }
+
+    function isObject(x) { return ((x != null) && (typeof x == 'object') && !Array.isArray(x)); }
+
+    // kvmd wraps every JSON answer as { ok: true, result: { ... } }
+    function parseApiResult(data, res) {
+        if (res.statusCode != 200) return null;
+        var r = null;
+        try { r = JSON.parse(data.toString()); } catch (ex) { return null; }
+        if (!isObject(r) || (r.ok !== true) || !isObject(r.result)) return null;
+        return r.result;
+    }
+
+    obj.powerOperation = function (event) {
+        var action = null;
+        // meshuser.js sends 'turnoff' for every power action on a IP-KVM node (reset, sleep...), only power off (2) is one
+        if (event.action == 'turnon') { action = 'on'; } else if ((event.action == 'turnoff') && (event.actiontype === 2)) { action = 'off'; }
+        if (action == null) return;
+        obj.fetch('/api/atx/power?action=' + action, 'POST', null, function (sender, tag, data, res) {
+            if (res.statusCode == 200) { obj.update(); }
+        });
+    }
+
+    obj.fetch = function (url, method, tag, func) {
+        if (obj.state == 0) return;
+
+        var rdata = [], rlen = 0, req = null;
+        const options = deviceRequestOptions(url, method);
+        options.timeout = 15000;
+        try {
+            req = https.request(options, function (res) {
+                if (obj.state == 0) { res.resume(); return; }
+                if (isAuthRejected(res)) { res.resume(); onAuthRejected(); return; }
+                res.on('data', function (d) {
+                    rlen += d.length;
+                    if (rlen > PIKVM_MAXRESPONSE) { req.destroy(new Error('Response too large')); return; }
+                    rdata.push(d);
+                });
+                res.on('end', function () {
+                    if (obj.state == 0) return;
+                    func(obj, tag, Buffer.concat(rdata), res);
+                });
+                res.on('close', function () { if (!res.complete) { setState(0); } }); // The connection closed in the middle of the answer, this gives no 'end' and no error
+            });
+        } catch (ex) { setState(0); return; } // Invalid request, for example credentials that cannot be sent as HTTP headers
+        req.on('error', function (error) { setState(0); });
+        req.on('timeout', function () { req.destroy(new Error('Timeout')); });
+        req.end();
+    }
+
+    // Handle a IP-KVM HTTP get request
+    obj.handleIpKvmGet = function (domain, reqinfo, req, res, next) {
+        if (reqinfo.relurl == '/') { res.redirect(reqinfo.preurl + obj.landingPath); return; }
+        if (reqinfo.relurl == obj.landingPath) { sendViewer(reqinfo, res); return; }
+        if (reqinfo.relurl == '/stream') { relayStream(reqinfo, req, res); return; }
+        res.sendStatus(404); // No other device path is reachable from the browser
+    }
+
+    // True if this user may send keyboard and mouse input
+    function hasInputRights(reqinfo) {
+        if (reqinfo.rights === MESHRIGHT_ADMIN) return true;
+        return ((typeof reqinfo.rights == 'number') && ((reqinfo.rights & MESHRIGHT_REMOTEVIEWONLY) == 0));
+    }
+
+    // True if this user may only send the limited set of keys
+    function hasLimitedInput(reqinfo) {
+        return ((reqinfo.rights !== MESHRIGHT_ADMIN) && ((reqinfo.rights & MESHRIGHT_DESKLIMITEDINPUT) != 0));
+    }
+
+    function escapeHtml(str) {
+        return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    // The viewer runs in a sandboxed, opaque origin like all IP-KVM content: no cookies, no storage, and all its URLs carry the access token.
+    function sendViewer(reqinfo, res) {
+        const name = escapeHtml(reqinfo.kvmport.name);
+        const config = JSON.stringify({ preurl: reqinfo.preurl, viewonly: !hasInputRights(reqinfo), limited: hasLimitedInput(reqinfo) }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+        const page = '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + name + ' - PiKVM</title>'
+            + '<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font-family:sans-serif;font-size:13px;overflow:hidden}'
+            + '#bar{height:28px;line-height:28px;padding:0 8px;background:#222;white-space:nowrap;overflow:hidden}#bar span{margin-right:16px}'
+            + '#view{position:absolute;top:28px;left:0;right:0;bottom:0;text-align:center}'
+            + '#screen{max-width:100%;max-height:100%;cursor:crosshair;-webkit-user-select:none;user-select:none}</style></head><body>'
+            + '<div id="bar"><span>' + name + '</span><span id="status"></span><span id="power"></span><button id="cad" type="button" style="display:none">Ctrl+Alt+Del</button></div>'
+            + '<div id="view"><img id="screen" alt="" draggable="false"></div>'
+            + '<script>(' + piKvmViewerMain.toString() + ')(' + config + ');</script></body></html>';
+        res.set('Content-Type', 'text/html; charset=utf-8');
+        res.set('Content-Security-Policy', IPKVM_DEVICE_CSP);
+        res.set('X-Content-Type-Options', 'nosniff');
+        res.set('Referrer-Policy', 'no-referrer'); // The URL carries an access token
+        res.set('Cache-Control', 'no-store');
+        res.end(page);
+    }
+
+    // Pipe the MJPEG stream of the device to the browser. This is not buffered.
+    function relayStream(reqinfo, req, res) {
+        // The viewer may only ask for the known uStreamer browser workaround flags
+        var query = [], ureq = null, relayId = relayNextId++, browserGone = false;
+        for (var i in PIKVM_STREAM_FLAGS) { if (req.query[PIKVM_STREAM_FLAGS[i]] === '1') { query.push(PIKVM_STREAM_FLAGS[i] + '=1'); } }
+        try {
+            ureq = https.request(deviceRequestOptions('/streamer/stream' + ((query.length > 0) ? ('?' + query.join('&')) : ''), 'GET'), function (ures) {
+                if (ures.statusCode != 200) {
+                    if (isAuthRejected(ures)) { onAuthRejected(); }
+                    ureq.destroy();
+                    if (!res.headersSent) { res.sendStatus(502); }
+                    return;
+                }
+                if (ures.headers['content-type']) { res.set('Content-Type', ures.headers['content-type']); }
+                // This content comes from the KVM device, so it gets the same sandbox as the other device content.
+                res.set('Content-Security-Policy', IPKVM_DEVICE_CSP);
+                res.set('X-Content-Type-Options', 'nosniff');
+                res.set('Referrer-Policy', 'no-referrer'); // The URL carries an access token
+                res.set('Cache-Control', 'no-store, no-transform');
+                ures.on('close', function () {
+                    res.end();
+                    // The device ended the stream. A browser does not report the end of a MJPEG picture, so tell the viewers to ask for it again.
+                    if (!browserGone) { for (var i in viewers) { relaySend(viewers[i], viewers[i].ws, '{"event_type":"stream_end","event":{}}'); } }
+                });
+                ures.pipe(res);
+            });
+        } catch (ex) { res.sendStatus(502); return; }
+        relays[relayId] = function () { ureq.destroy(); };
+        ureq.on('error', function (error) { if (!res.headersSent) { res.sendStatus(502); } else { res.destroy(); } });
+        ureq.on('close', function () { delete relays[relayId]; });
+        res.on('close', function () { browserGone = true; ureq.destroy(); }); // The browser went away
+        ureq.end();
+    }
+
+    function isIntInRange(v, min, max) { return ((typeof v == 'number') && Number.isInteger(v) && (v >= min) && (v <= max)); }
+
+    // Returns a clean copy of a browser event if it is a well-formed HID event kvmd accepts over its websocket, null otherwise.
+    // Shapes are from kvmd/apps/kvmd/api/hid.py and kvmd/apps/kvmd/server.py.
+    function cleanHidEvent(msg, limited) {
+        if (!isObject(msg) || (typeof msg.event_type != 'string') || !isObject(msg.event)) return null;
+        const e = msg.event;
+        var out = null;
+        if (msg.event_type == 'key') {
+            if ((typeof e.key != 'string') || (PIKVM_KEYS[e.key] !== 1) || (typeof e.state != 'boolean')) return null;
+            if ((limited === true) && (PIKVM_LIMITED_KEYS[e.key] !== 1)) return null;
+            out = { key: e.key, state: e.state };
+            if (e.finish === true) { out.finish = true; }
+        } else if (msg.event_type == 'mouse_button') {
+            if ((typeof e.button != 'string') || (PIKVM_BUTTONS[e.button] !== 1) || (typeof e.state != 'boolean')) return null;
+            out = { button: e.button, state: e.state };
+        } else if (msg.event_type == 'mouse_move') {
+            if (!isObject(e.to) || !isIntInRange(e.to.x, -32768, 32767) || !isIntInRange(e.to.y, -32768, 32767)) return null;
+            out = { to: { x: e.to.x, y: e.to.y } };
+        } else if ((msg.event_type == 'mouse_relative') || (msg.event_type == 'mouse_wheel')) {
+            const deltas = Array.isArray(e.delta) ? e.delta : [e.delta], cleanDeltas = [];
+            if ((deltas.length < 1) || (deltas.length > 64)) return null;
+            for (var i = 0; i < deltas.length; i++) {
+                if (!isObject(deltas[i]) || !isIntInRange(deltas[i].x, -127, 127) || !isIntInRange(deltas[i].y, -127, 127)) return null;
+                cleanDeltas.push({ x: deltas[i].x, y: deltas[i].y });
+            }
+            out = { delta: Array.isArray(e.delta) ? cleanDeltas : cleanDeltas[0] };
+            if (e.squash === true) { out.squash = true; }
+        } else if (msg.event_type == 'ping') {
+            out = {};
+        } else {
+            return null;
+        }
+        return { event_type: msg.event_type, event: out };
+    }
+
+    function logConnection(session) {
+        const kvmport = session.reqinfo.kvmport, reqinfo = session.reqinfo;
+        var event = { etype: 'relay', action: 'relaylog', domain: reqinfo.domain, userid: reqinfo.userid, username: reqinfo.username, msgid: 15, msgArgs: [kvmport.name, reqinfo.clientIp, hostname], msg: 'Started desktop session' + ' \"' + kvmport.name + '\" from ' + reqinfo.clientIp + ' to ' + hostname, protocol: 2, nodeid: reqinfo.nodeid };
+        parent.parent.DispatchEvent(['*', reqinfo.userid, reqinfo.nodeid, kvmport.meshid], obj, event);
+    }
+
+    function logDisconnection(session) {
+        const kvmport = session.reqinfo.kvmport, reqinfo = session.reqinfo;
+        const seconds = Math.floor((Date.now() - session.connectionStart) / 1000);
+        var event = { etype: 'relay', action: 'relaylog', domain: reqinfo.domain, userid: reqinfo.userid, username: reqinfo.username, msgid: 11, msgArgs: [kvmport.name, reqinfo.clientIp, hostname, seconds], msg: 'Ended desktop session' + ' \"' + kvmport.name + '\" from ' + reqinfo.clientIp + ' to ' + hostname + ', ' + seconds + ' second(s)', protocol: 2, nodeid: reqinfo.nodeid, bytesin: session.bytesIn, bytesout: session.bytesOut };
+        parent.parent.DispatchEvent(['*', reqinfo.userid, reqinfo.nodeid, kvmport.meshid], obj, event);
+    }
+
+    // Send to one side of a viewer session. A peer that stopped reading gets its session closed, not an ever growing queue.
+    function relaySend(session, socket, msg) {
+        if (socket.bufferedAmount > PIKVM_MAXBUFFER) { session.close(); return; }
+        try { socket.send(msg); } catch (ex) { }
+    }
+
+    // Handle a IP-KVM HTTP websocket request
+    // Browser <-> MeshCentral <-> device /api/ws. Only filtered JSON events are relayed, in both directions.
+    obj.handleIpKvmWebSocket = function (domain, reqinfo, ws, req) {
+        if (reqinfo.relurl != '/ws') { try { ws.close(); } catch (ex) { } return; }
+
+        const WebSocket = require('ws');
+        const session = { reqinfo: reqinfo, ws: ws, id: relayNextId++, canInput: hasInputRights(reqinfo), limited: hasLimitedInput(reqinfo), open: false, closed: false, connectionStart: 0, bytesIn: 0, bytesOut: 0 };
+
+        // Close both sides, this can be called many times
+        function closeSession() {
+            if (session.closed) return;
+            session.closed = true;
+            delete relays[session.id];
+            delete viewers[session.id];
+            if (session.open) { logDisconnection(session); }
+            try { ws.close(); } catch (ex) { }
+            if (session.wsDevice != null) { try { session.wsDevice.terminate(); } catch (ex) { } }
+        }
+        session.close = closeSession;
+        relays[session.id] = closeSession;
+        viewers[session.id] = session;
+
+        // Browser side
+        ws.on('message', function (data, isBinary) {
+            // Nothing before the device is connected
+            if ((session.open !== true) || (isBinary === true) || (data.length > PIKVM_MAXEVENT)) return;
+            var msg = null;
+            try { msg = cleanHidEvent(JSON.parse(data.toString()), session.limited); } catch (ex) { }
+            if (msg == null) return;
+            if ((session.canInput !== true) && (msg.event_type != 'ping')) return; // No input at all from a view-only user, only the keepalive
+            msg = JSON.stringify(msg);
+            session.bytesOut += msg.length;
+            relaySend(session, session.wsDevice, msg);
+        });
+        ws.on('close', function () { parent.parent.debug('relay', 'PiKVM: Relay browser websocket closed'); closeSession(); });
+        ws.on('error', function (err) { parent.parent.debug('relay', 'PiKVM: Relay browser websocket error: ' + err); closeSession(); });
+
+        // Device side. "stream=1" counts this session as a video client, kvmd keeps the streamer running while there is one.
+        try {
+            parent.parent.debug('relay', 'PiKVM: Relay connecting to: wss://' + deviceHost() + ':' + devicePort() + '/api/ws');
+            session.wsDevice = new WebSocket('wss://' + deviceHost() + ':' + devicePort() + '/api/ws?stream=1', { rejectUnauthorized: false, headers: getAuthHeaders() });
+        } catch (ex) { closeSession(); return; }
+        session.wsDevice.on('open', function () {
+            if (session.closed) return;
+            parent.parent.debug('relay', 'PiKVM: Relay websocket open');
+            session.open = true;
+            session.connectionStart = Date.now();
+            logConnection(session);
+        });
+        session.wsDevice.on('message', function (data, isBinary) {
+            if ((session.closed) || (isBinary === true) || (data.length > PIKVM_MAXEVENT)) return;
+            var msg = null;
+            try { msg = JSON.parse(data.toString()); } catch (ex) { return; }
+            // Only relay the device events the viewer needs, never anything else (the "info" event for example describes the device authentication)
+            if (!isObject(msg) || (typeof msg.event_type != 'string') || (PIKVM_DEVICE_EVENTS[msg.event_type] !== 1)) return;
+            msg = JSON.stringify({ event_type: msg.event_type, event: msg.event });
+            session.bytesIn += msg.length;
+            relaySend(session, ws, msg);
+        });
+        session.wsDevice.on('unexpected-response', function (dreq, dres) {
+            parent.parent.debug('relay', 'PiKVM: Relay websocket refused: ' + dres.statusCode);
+            if (isAuthRejected(dres)) { onAuthRejected(); }
+            try { dreq.destroy(); } catch (ex) { }
+            closeSession();
+        });
+        session.wsDevice.on('close', function () { parent.parent.debug('relay', 'PiKVM: Relay websocket closed'); closeSession(); });
+        session.wsDevice.on('error', function (err) { parent.parent.debug('relay', 'PiKVM: Relay websocket error: ' + err); closeSession(); });
+    }
+
+    return obj;
+}
+
+// Browser side of the PiKVM viewer. This function is not called by the server: its source is placed in the viewer page
+// (see sendViewer), so it must only use what it gets as argument and what a browser provides.
+function piKvmViewerMain(cfg) {
+    var img = document.getElementById('screen'), statusEl = document.getElementById('status'), powerEl = document.getElementById('power'), cadEl = document.getElementById('cad');
+    var ws = null, streamTimer = null, streamerOnline = false, moveTimer = null, pendingMove = null, lastWheel = 0, pressedKeys = {}, pressedButtons = {};
+    var isMac = /Mac/.test(navigator.platform || navigator.userAgent);
+    var buttonNames = ['left', 'middle', 'right', 'up', 'down']; // MouseEvent.button to kvmd button name
+
+    function setStatus(text) { statusEl.textContent = text; }
+
+    function send(type, event) {
+        if ((ws != null) && (ws.readyState == 1)) { ws.send(JSON.stringify({ event_type: type, event: event })); }
+    }
+
+    // Video: the MJPEG stream is shown by a plain image
+    function startStream() {
+        if (streamTimer != null) { clearTimeout(streamTimer); streamTimer = null; }
+        var ua = navigator.userAgent, flag = '';
+        if (/Chrome|Chromium/.test(ua)) { flag = 'advance_headers=1&'; } else if (/Safari/.test(ua)) { flag = 'dual_final_frames=1&'; } // Same browser fixes as the PiKVM web client
+        img.src = cfg.preurl + '/stream?' + flag + 'r=' + Date.now();
+    }
+    img.onerror = function () { if (streamTimer == null) { streamTimer = setTimeout(startStream, 3000); } };
+
+    // Device events and input go thru a websocket
+    function connect() {
+        setStatus('Connecting...');
+        ws = new WebSocket(((location.protocol == 'https:') ? 'wss://' : 'ws://') + location.host + cfg.preurl + '/ws');
+        ws.onopen = function () {
+            setStatus(cfg.viewonly ? 'Connected, view only' : 'Connected');
+            // kvmd starts its streamer for this session, the picture is asked for once the device reports it running (see below), or after a while if it never does
+            streamerOnline = false;
+            if (streamTimer == null) { streamTimer = setTimeout(startStream, 3000); }
+        };
+        ws.onmessage = function (e) {
+            var m = null;
+            try { m = JSON.parse(e.data); } catch (ex) { return; }
+            if ((m == null) || (m.event == null)) return;
+            if (m.event_type == 'stream_end') { startStream(); } // From the server: the device ended the stream, the picture does not report that
+            if ((m.event_type == 'streamer') && (m.event.streamer !== undefined)) {
+                // "streamer" is null while the streamer of the device is not running. Updates only carry what changed.
+                var online = (m.event.streamer != null);
+                if (online && !streamerOnline) { startStream(); }
+                streamerOnline = online;
+            }
+            if (m.event_type == 'atx') {
+                var known = ((m.event.enabled === true) && (m.event.leds != null) && (typeof m.event.leds.power == 'boolean'));
+                powerEl.textContent = known ? (m.event.leds.power ? 'Power: on' : 'Power: off') : '';
+            }
+        };
+        ws.onclose = function () { ws = null; pressedKeys = {}; pressedButtons = {}; setStatus('Disconnected, retrying...'); setTimeout(connect, 3000); };
+    }
+    setInterval(function () { send('ping', {}); }, 10000);
+    connect();
+    if (cfg.viewonly) return;
+
+    // Mouse, absolute position over the picture mapped to the -32768..32767 range kvmd uses
+    function mousePos(e) {
+        var r = img.getBoundingClientRect();
+        if ((r.width < 2) || (r.height < 2)) return null;
+        function map(v, size) { return Math.min(32767, Math.max(-32768, Math.round((v * 65535) / (size - 1)) - 32768)); }
+        return { x: map(e.clientX - r.left, r.width), y: map(e.clientY - r.top, r.height) };
+    }
+    function flushMove() {
+        if (moveTimer != null) { clearTimeout(moveTimer); moveTimer = null; }
+        if (pendingMove != null) { send('mouse_move', { to: pendingMove }); pendingMove = null; }
+    }
+    function mouseButton(e, state) {
+        var name = buttonNames[e.button];
+        if (name == null) return;
+        if (state) { pressedButtons[name] = 1; } else { if (pressedButtons[name] == null) return; delete pressedButtons[name]; }
+        e.preventDefault();
+        flushMove(); // The click must land where the pointer is
+        send('mouse_button', { button: name, state: state });
+    }
+    img.addEventListener('mousemove', function (e) { pendingMove = mousePos(e); if (moveTimer == null) { moveTimer = setTimeout(flushMove, 20); } });
+    img.addEventListener('mousedown', function (e) { pendingMove = mousePos(e); mouseButton(e, true); });
+    document.addEventListener('mouseup', function (e) { mouseButton(e, false); });
+    img.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    img.addEventListener('dragstart', function (e) { e.preventDefault(); });
+    img.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        var now = Date.now(), dx = 0, dy = 0;
+        if ((now - lastWheel) < 50) return;
+        lastWheel = now;
+        if (e.deltaX > 0) { dx = -5; } else if (e.deltaX < 0) { dx = 5; }
+        if (e.deltaY > 0) { dy = -5; } else if (e.deltaY < 0) { dy = 5; }
+        if ((dx != 0) || (dy != 0)) { send('mouse_wheel', { delta: { x: dx, y: dy } }); }
+    }, { passive: false });
+
+    // Keyboard, kvmd key names are KeyboardEvent.code values
+    document.addEventListener('keydown', function (e) {
+        e.preventDefault();
+        if (!e.code || e.repeat) return;
+        pressedKeys[e.code] = 1;
+        send('key', { key: e.code, state: true });
+    });
+    document.addEventListener('keyup', function (e) {
+        e.preventDefault();
+        if (!e.code) return;
+        delete pressedKeys[e.code];
+        // macOS gives no keyup for keys released while Cmd is held, so release them all when Cmd goes up (as the PiKVM web client does)
+        if (isMac && ((e.code == 'MetaLeft') || (e.code == 'MetaRight'))) { releaseKeys(); }
+        send('key', { key: e.code, state: false });
+    });
+    function releaseKeys() {
+        for (var k in pressedKeys) { send('key', { key: k, state: false }); }
+        pressedKeys = {};
+    }
+    window.addEventListener('blur', function () {
+        // Do not leave keys or buttons held down on the remote computer
+        releaseKeys();
+        for (var b in pressedButtons) { send('mouse_button', { button: b, state: false }); }
+        pressedButtons = {};
+    });
+
+    // The browser never gets Ctrl+Alt+Del, so there is a button for it
+    if (!cfg.limited) { cadEl.style.display = ''; } // These keys are not in the limited input set
+    cadEl.onclick = function () {
+        var keys = ['ControlLeft', 'AltLeft', 'Delete'], i;
+        for (i = 0; i < keys.length; i++) { send('key', { key: keys[i], state: true }); }
+        for (i = keys.length - 1; i >= 0; i--) { send('key', { key: keys[i], state: false }); }
+        cadEl.blur();
+    };
+}
+
+
 // Mini TCP port router
 function CreateMiniRouter(parent, nodeid, targetHost, targetPort) {
     const Net = require('net');
@@ -1160,3 +1718,4 @@ function CreateMiniRouter(parent, nodeid, targetHost, targetPort) {
 
 module.exports.CreateIPKVMManager = CreateIPKVMManager;
 module.exports.CreateRaritanKX3Manager = CreateRaritanKX3Manager;
+module.exports.CreatePiKvmManager = CreatePiKvmManager;

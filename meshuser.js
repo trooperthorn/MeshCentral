@@ -2320,7 +2320,7 @@ module.exports.CreateMeshUser = function (parent, db, ws, req, args, domain, use
                         else if ((domain.ipkvm == null) && (command.meshtype == 4)) { err = 'Invalid group type'; } // IP KVM device group type is not allowed unless enabled
                         else if ((command.parent != null) && (typeof command.parent !== 'string' || !parent.meshes[command.parent] || parent.meshes[command.parent].domain !== domain.id)) { err = 'Invalid parent group'; }
                         if ((err == null) && (command.meshtype == 4)) {
-                            if ((command.kvmmodel < 1) || (command.kvmmodel > 2)) { err = 'Invalid KVM model'; }
+                            if ((command.kvmmodel < 1) || (command.kvmmodel > 3)) { err = 'Invalid KVM model'; }
                             else if (common.validateString(command.kvmhost, 1, 128) == false) { err = 'Invalid KVM hostname'; }
                             else if (common.validateString(command.kvmuser, 1, 128) == false) { err = 'Invalid KVM username'; }
                             else if (common.validateString(command.kvmpass, 1, 128) == false) { err = 'Invalid KVM password'; }
@@ -3530,7 +3530,7 @@ module.exports.CreateMeshUser = function (parent, db, ws, req, args, domain, use
                                 if (node.mtype == 4) {
                                     // Send out an event to perform turn off command on the port
                                     const targets = parent.CreateNodeDispatchTargets(node.meshid, node._id, ['devport-operation', 'server-users', user._id]);
-                                    const event = { etype: 'node', userid: user._id, username: user.name, nodeid: node._id, action: 'turnoff', domain: domain.id, portid: node.portid, porttype: node.porttype, portnum: node.portnum, meshid: node.meshid, mtype: node.mtype, msgid: 133, msg: "Turn off." };
+                                    const event = { etype: 'node', userid: user._id, username: user.name, nodeid: node._id, action: 'turnoff', actiontype: command.actiontype, domain: domain.id, portid: node.portid, porttype: node.porttype, portnum: node.portnum, meshid: node.meshid, mtype: node.mtype, msgid: 133, msg: "Turn off." };
                                     if(user._id === req.session.userid && req.session.tokenUser != null && req.session.tokenName != null) {
                                         event.tokenName = req.session.tokenName; event.tokenUser = req.session.tokenUser;
                                     }
